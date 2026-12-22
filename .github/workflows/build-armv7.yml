@@ -1,0 +1,109 @@
+﻿name: Build armv7-linux-androideabi release
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Pumpkin-MC/Pumpkin branch, tag, or commit SHA"
+        required: false
+        default: "master"
+        type: string
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+  # Matches upstream release.yml: fat LTO OOMs 16 GB GitHub Linux runners.
+  CARGO_PROFILE_RELEASE_LTO: thin
+
+jobs:
+  build_armv7_android:
+    name: Build Pumpkin release for Android (armeabi-v7a)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout patch repo
+        uses: actions/checkout@v4
+
+      - name: Checkout upstream Pumpkin
+        uses: actions/checkout@v4
+        with:
+          repository: Pumpkin-MC/Pumpkin
+          ref: ${{ inputs.upstream_ref }}
+          path: upstream
+
+      - name: Record upstream commit
+        shell: bash
+        run: |
+          echo "UPSTREAM_SHA=$(git -C upstream rev-parse --short HEAD)" | tee -a "$GITHUB_ENV"
+          git -C upstream log -1 --oneline
+
+      - name: Apply patches (if any)
+        shell: bash
+        run: |
+          shopt -s nullglob
+          patches=(patches/*.patch)
+          if [ ${#patches[@]} -gt 0 ]; then
+            for p in "${patches[@]}"; do
+              echo "Applying $p"
+              git -C upstream apply "../$p"
+            done
+          else
+            echo "No patches yet — building clean upstream."
+          fi
+
+      - name: Update stable Rust and add armv7-linux-androideabi
+        run: |
+          rustup update stable && rustup default stable
+          rustup target add armv7-linux-androideabi
+
+      - name: Setup Android NDK r30
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r30
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-armv7
+          workspaces: upstream
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk
+
+      - name: Build release binary for armeabi-v7a
+        working-directory: upstream
+        env:
+          CARGO_NDK_PLATFORM: 24
+        run: |
+          set -o pipefail
+          cargo ndk -t armeabi-v7a build --release --locked --package pumpkin 2>&1 | tee ../armv7-build.log
+
+      - name: Package and inspect ELF binary
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp upstream/target/armv7-linux-androideabi/release/pumpkin dist/pumpkin-armv7-android
+          echo "=== file ==="
+          file dist/pumpkin-armv7-android
+          echo "=== size ==="
+          ls -lh dist/pumpkin-armv7-android
+          echo "=== NEEDED shared libs ==="
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d dist/pumpkin-armv7-android | grep NEEDED || true
+          echo "=== sha256 ==="
+          sha256sum dist/pumpkin-armv7-android | tee dist/pumpkin-armv7-android.sha256
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: armv7-build-log
+          path: armv7-build.log
+
+      - name: Upload pumpkin-armv7-android binary
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pumpkin-armv7-android
+          compression-level: 9
+          path: |
+            dist/pumpkin-armv7-android
+            dist/pumpkin-armv7-android.sha256
